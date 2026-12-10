@@ -508,7 +508,7 @@ class TeleopPlanner:
         if self.anchor is None:
             tcp = np.asarray(get_tcp(), dtype=float)
             self.config.check_workspace(tcp[:3])
-            self.anchor = (position, rotation, tcp)
+            self.anchor = (rotation, tcp)
             if self.config.pose_filter:
                 self.filter = HandPoseFilter(position, rotation, frame["time_ms"], self.config.adaptive_tracking)
             self.previous_hand_position = position
@@ -518,7 +518,7 @@ class TeleopPlanner:
             self.clutch_xyz = tcp[:3].copy()
             self.rotation_only = self.force_rotation_only or (buttons[1]["pressed"] and buttons[1]["value"] >= .6)
             return Action("engage", reason="定点转腕，TCP 的 XYZ 目标已锁定。" if self.rotation_only else "平移与转腕跟随。")
-        p0, r0, tcp0 = self.anchor
+        r0, tcp0 = self.anchor
         hand_step = np.zeros(3) if self.rotation_only else basis @ (position - self.previous_hand_position) * 1000
         continuous = self.config.continuous_wrist
         rotation_ref = self.previous_hand_rotation if continuous else r0
@@ -1469,7 +1469,7 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
             if action.kind != "idle" and (action.kind != previous_kind
                                            or (action.kind in ("pose", "base", "lift") and now-previous_print >= 0.4)
                                            or action.kind == "gripper"):
-                origin = planner.anchor[2] if action.kind == "pose" else None
+                origin = planner.anchor[1] if action.kind == "pose" else None
                 print_action(action, ik, origin=origin, feedback=feedback)
                 previous_print = now
             if action.kind != "idle":

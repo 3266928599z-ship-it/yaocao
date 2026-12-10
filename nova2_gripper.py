@@ -33,7 +33,7 @@ def working_limits(closed, stroke):
 
 def unreferenced_text(actual):
     return (f"夹爪尚未初始化（0），原始反馈 {actual}/1000，位置基准无效。"
-            "齿条啮合及闭合止挡核实后，选 2 向闭合端单向回零。选 6 可只读诊断。")
+            "请先核对齿条啮合及闭合止挡，再通过夹爪维护功能建立闭合基准。")
 
 
 def opening_to_raw(opening, limits):
@@ -85,7 +85,7 @@ class Gripper:
             return None
         except (KeyError, TypeError, ValueError):
             pass
-        raise ValueError(f"夹爪标定文件无效：{self.path}。选 2 可重新标定。")
+        raise ValueError(f"夹爪标定文件无效：{self.path}。请核对标定文件，必要时重新标定。")
 
     def save_reference(self, closed, stroke=WORKING_STROKE):
         closed, opened = working_limits(closed, stroke)
@@ -180,7 +180,7 @@ class Gripper:
         if fault:
             raise ValueError(f"夹爪故障码 0x{fault:04X}，请先核对故障原因。")
         if not homing and self.read(DIRECTION) != 1:
-            raise ValueError("当前为张开方向基准，请先选 2 向闭合端建立基准。")
+            raise ValueError("当前为张开方向基准，请先通过夹爪维护功能建立闭合基准。")
         return state
 
     def home_closed(self, confirm):
@@ -356,12 +356,12 @@ class Gripper:
                 continue
             self.move(1000, confirm, calibration_limits=(closed, int(choice)))
 
-    def move(self, target, confirm, *, still_active=None, calibration_limits=None):
+    def move(self, target, confirm, *, calibration_limits=None):
         try:
             state = self.idle_state()
             limits = self.limits() if calibration_limits is None else calibration_limits
             if limits is None:
-                print("尚无闭合基准。选 2 确认闭合端，程序会沿用原标定的工作行程。")
+                print("尚无闭合基准。请先通过夹爪维护功能确认闭合端。")
                 return
         except ValueError as exc:
             print(exc)
@@ -391,9 +391,6 @@ class Gripper:
         if (self.idle_state() != state or (calibration_limits is None and self.limits() != limits)
                 or (calibration_limits is not None and self.read(0x0402) != 0)):
             raise ValueError("设置期间状态或标定已变化，未发送位置目标。")
-        if still_active is not None and not still_active():
-            print("手柄按键已释放或追踪中断，本次取消开合。")
-            return
         self._set_register(POSITION, raw)
         if self.read(POSITION) != raw:
             raise ValueError("目标开度未获确认，请查看状态。")
