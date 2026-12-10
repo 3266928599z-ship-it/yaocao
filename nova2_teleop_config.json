@@ -1,0 +1,46 @@
+{
+  "quest_to_base_rotation": [
+    [
+      -0.108661569736756,
+      0.0,
+      -0.9940788013343529
+    ],
+    [
+      -0.9940788013343529,
+      0.0,
+      0.108661569736756
+    ],
+    [
+      0.0,
+      1.0,
+      0.0
+    ]
+  ],
+  "calibration_stream_id": "8316c4152d82063fa2d2944a",
+  "calibration_reference_space": "local-floor",
+  "translation_scale": 1.0,
+  "rotation_scale": 1.0,
+  "rotation_only_scale": 1.0,
+  "max_translation_mm": 180.0,
+  "max_hand_frame_jump_mm": 80.0,
+  "max_rotation_deg": 120.0,
+  "continuous_wrist": true,
+  "workspace_axes": "RZ",
+  "workspace_min_mm": [
+    200.0,
+    150.0
+  ],
+  "workspace_max_mm": [
+    550.0,
+    500.0
+  ],
+  "tool_index": 0,
+  "max_joint_speed_deg_s": 6.0,
+  "rotation_only_joint_speed_deg_s": 6.0,
+  "adaptive_tracking": true,
+  "velocity_following": true,
+  "tracking_controller": "qp",
+  "qp_speed_deg_s": 30.0,
+  "adaptive_max_joint_speed_deg_s": 20.0,
+  "servo_validated": true
+}

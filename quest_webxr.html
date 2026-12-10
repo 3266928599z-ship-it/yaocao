@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quest WebXR 追踪</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #101719; color: #e9f1ef; font: 16px/1.6 system-ui, sans-serif; }
+    main { max-width: 1100px; margin: auto; padding: 48px 24px; }
+    h1 { font-size: clamp(28px, 4vw, 44px); letter-spacing: -.04em; margin: 0 0 8px; }
+    h2 { font-size: 19px; margin: 0 0 14px; }
+    p { color: #adbcb9; margin: 8px 0; }
+    .tag { color: #85e1b4; font: 13px monospace; letter-spacing: .08em; }
+    .status { padding: 16px 20px; border: 1px solid #385553; background: #172426; border-radius: 12px; margin: 24px 0; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .card { padding: 22px; border: 1px solid #334345; border-radius: 12px; background: #172021; min-width: 0; }
+    .data { font: 14px/1.8 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: #c2eedc; }
+    button { border: none; background: #83e0b0; color: #0f251e; font-size: 17px; font-weight: 650; padding: 14px 24px; border-radius: 8px; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: default; }
+    a { color: #8de4bd; }
+    .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 20px; margin-top: 24px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<main>
+  <div class="tag">LOCAL · READ ONLY</div>
+  <h1>Quest WebXR 追踪</h1>
+  <p>手柄位置、姿态和按键实时数据</p>
+  <div class="status" id="status" role="status">检查环境中…</div>
+  <section id="source" hidden>
+    <div class="card">
+      <h2>开始头显追踪</h2>
+      <p>选择透视 AR 后可以看到真实房间，同时读取手柄位姿和按键。VR 模式用于独立追踪测试。</p>
+      <p>标定时请按头显内的步骤提示操作。使用 Quest 系统菜单退出追踪。</p>
+      <div class="actions"><button id="enterAR" disabled>进入透视 AR</button><button id="enter" disabled>进入 VR</button><a id="monitorLink">打开电脑监视器</a></div>
+    </div>
+  </section>
+  <section id="monitor" hidden>
+    <div class="grid">
+      <div class="card"><h2>左手柄</h2><div class="data" id="left">等待数据</div></div>
+      <div class="card"><h2>右手柄</h2><div class="data" id="right">等待数据</div></div>
+      <div class="card"><h2>头显</h2><div class="data" id="head">等待数据</div></div>
+    </div>
+    <p>位置单位为米，姿态为四元数 XYZW。按键编号为 WebXR Gamepad 原始索引。</p>
+  </section>
+</main>
+<canvas id="xrCanvas" hidden></canvas>
+<script>
+"use strict";
+const statusBox = document.getElementById("status");
+const key = new URLSearchParams(location.search).get("k") || "";
+const query = "?k=" + encodeURIComponent(key);
+const socketURL = role => "wss://" + location.host + "/ws/" + role + query;
+const numberList = (values, precision = 4) => values.map(x => x.toFixed(precision)).join("  ");
+const poseText = pose => "XYZ  " + numberList(pose.position) + "\nXYZW " + numberList(pose.orientation);
+
+function showHand(hand) {
+  if (!hand) return "当前无有效手柄追踪";
+  const pressed = hand.buttons.map((b, i) => b.pressed ? i : null).filter(i => i !== null);
+  const values = hand.buttons.map((b, i) => i + ": " + b.value.toFixed(2) + (b.pressed ? " ●" : "")).join("\n");
+  return poseText(hand.pose) + "\n\n按下: " + (pressed.join(", ") || "无") +
+    "\n" + (values || "没有 gamepad 数据") + "\n\n摇杆: " + numberList(hand.axes, 2) +
+    "\n" + (hand.profiles || []).join(" / ");
+}
+
+function startMonitor() {
+  document.getElementById("monitor").hidden = false;
+  statusBox.textContent = "等待 Quest 连接…";
+  const socket = new WebSocket(socketURL("monitor"));
+  socket.onmessage = event => {
+    const data = JSON.parse(event.data);
+    const live = data.connected && data.frame && data.age_s < 1;
+    statusBox.textContent = live
+      ? "实时接收 · " + data.hz.toFixed(1) + " Hz · " + data.count + " 帧 · " + (data.frame.session_mode || "WebXR") + " · " + data.frame.reference_space + " · 无效帧 " + data.rejected
+      : data.connected ? "Quest 已连接，等待有效追踪帧" : "等待 Quest 连接";
+    document.getElementById("left").textContent = live ? showHand(data.frame.hands.left) : "等待数据";
+    document.getElementById("right").textContent = live ? showHand(data.frame.hands.right) : "等待数据";
+    document.getElementById("head").textContent = live ? poseText(data.frame.head) : "等待数据";
+  };
+  socket.onclose = () => {
+    statusBox.textContent = "监视器已断开";
+    for (const id of ["left", "right", "head"]) document.getElementById(id).textContent = "等待数据";
+    setTimeout(startMonitor, 2000);
+  };
+}
+
+function serializePose(transform) {
+  const p = transform.position, q = transform.orientation;
+  return {position: [p.x, p.y, p.z], orientation: [q.x, q.y, q.z, q.w]};
+}
+
+function handSample(frame, source, space) {
+  if (!source.gripSpace || source.targetRayMode !== "tracked-pointer" || source.hand) return null;
+  const tracking = frame.getPose(source.gripSpace, space);
+  if (!tracking) return null;
+  const pad = source.gamepad;
+  return {
+    pose: serializePose(tracking.transform),
+    emulated_position: tracking.emulatedPosition,
+    mapping: pad ? pad.mapping : "",
+    profiles: [...source.profiles],
+    buttons: pad ? Array.from(pad.buttons, b => ({pressed: b.pressed, touched: b.touched, value: b.value})) : [],
+    axes: pad ? Array.from(pad.axes) : []
+  };
+}
+
+function sampleHands(frame, space) {
+  const hands = {left: null, right: null};
+  const trackedTouch = hand => hand && hand.emulated_position === false &&
+    hand.mapping === "xr-standard" && hand.buttons.length >= 6 &&
+    hand.profiles.some(profile => /^(meta-quest-touch|oculus-touch)/.test(profile));
+  for (const source of frame.session.inputSources) {
+    const side = source.handedness;
+    if (side !== "left" && side !== "right") continue;
+    const hand = handSample(frame, source, space);
+    // The browser can expose a hand and a Touch controller on the same side.
+    if (hand && !trackedTouch(hands[side])) hands[side] = hand;
+  }
+  return hands;
+}
+
+function makeRenderer(gl, floorSpace, passthrough) {
+  const vertex = "attribute vec3 aPosition; attribute vec3 aColor; uniform mat4 uProjection; uniform mat4 uView; uniform mat4 uModel; varying vec3 color; void main(){color=aColor; gl_Position=uProjection*uView*uModel*vec4(aPosition,1.0);}";
+  const fragment = "precision mediump float; varying vec3 color; void main(){gl_FragColor=vec4(color,1.0);}";
+  function shader(type, source) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, source); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, vertex));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, fragment));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  const pos = gl.getAttribLocation(program, "aPosition"), color = gl.getAttribLocation(program, "aColor");
+  const projection = gl.getUniformLocation(program, "uProjection"), view = gl.getUniformLocation(program, "uView"), model = gl.getUniformLocation(program, "uModel");
+  const identity = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  function buffer(values) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(values), gl.STATIC_DRAW);
+    return {b, count: values.length / 6};
+  }
+  const axes = buffer([
+    0,0,0, 1,.2,.2, .13,0,0, 1,.2,.2,
+    0,0,0, .2,1,.3, 0,.13,0, .2,1,.3,
+    0,0,0, .25,.65,1, 0,0,.13, .25,.65,1
+  ]);
+  const grid = [];
+  const y = floorSpace ? 0 : -1.2;
+  const c = [.19,.34,.34];
+  for (let i = -10; i <= 10; i++) {
+    const v = i / 5;
+    grid.push(v,y,-2,...c, v,y,2,...c, -2,y,v,...c, 2,y,v,...c);
+  }
+  const floor = buffer(grid);
+  const panelCanvas = document.createElement("canvas");
+  panelCanvas.width = 1024;
+  panelCanvas.height = 320;
+  const panelContext = panelCanvas.getContext("2d");
+  const panelProgram = gl.createProgram();
+  gl.attachShader(panelProgram, shader(gl.VERTEX_SHADER, "attribute vec3 p; attribute vec2 uv; uniform mat4 projection; varying vec2 v; void main(){v=uv; gl_Position=projection*vec4(p,1.0);}"));
+  gl.attachShader(panelProgram, shader(gl.FRAGMENT_SHADER, "precision mediump float; uniform sampler2D tex; varying vec2 v; void main(){gl_FragColor=texture2D(tex,v);}"));
+  gl.linkProgram(panelProgram);
+  const panelPosition = gl.getAttribLocation(panelProgram, "p");
+  const panelUV = gl.getAttribLocation(panelProgram, "uv");
+  const panelProjection = gl.getUniformLocation(panelProgram, "projection");
+  const panelTexture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, panelTexture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const panelBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, panelBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+    -.55,.31,-1.25,0,0, .55,.31,-1.25,1,0,
+    -.55,-.034,-1.25,0,1, .55,-.034,-1.25,1,1
+  ]), gl.STATIC_DRAW);
+  let lastInstruction = null;
+  function renderInstruction(eye, instruction) {
+    if (!instruction) return;
+    if (lastInstruction !== instruction) {
+      lastInstruction = instruction;
+      panelContext.fillStyle = "#102a25";
+      panelContext.fillRect(0,0,1024,320);
+      panelContext.fillStyle = "#b9f9d7";
+      panelContext.font = "bold 40px sans-serif";
+      panelContext.fillText("Nova 2 遥操", 40, 55);
+      panelContext.fillStyle = "#ffffff";
+      panelContext.font = "36px sans-serif";
+      const lines = [];
+      for (const paragraph of instruction.split("\n")) {
+        let line = "";
+        for (const character of paragraph) {
+          if (panelContext.measureText(line + character).width > 940) {
+            lines.push(line); line = "";
+          }
+          line += character;
+        }
+        lines.push(line);
+      }
+      lines.slice(0,4).forEach((line,index) => panelContext.fillText(line,40,115+index*49));
+      gl.bindTexture(gl.TEXTURE_2D, panelTexture);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,panelCanvas);
+    }
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(panelProgram);
+    gl.uniformMatrix4fv(panelProjection,false,eye.projectionMatrix);
+    gl.bindTexture(gl.TEXTURE_2D,panelTexture);
+    gl.bindBuffer(gl.ARRAY_BUFFER,panelBuffer);
+    gl.enableVertexAttribArray(panelPosition);
+    gl.enableVertexAttribArray(panelUV);
+    gl.vertexAttribPointer(panelPosition,3,gl.FLOAT,false,20,0);
+    gl.vertexAttribPointer(panelUV,2,gl.FLOAT,false,20,12);
+    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    gl.enable(gl.DEPTH_TEST);
+    gl.useProgram(program);
+  }
+  function draw(item, matrix) {
+    gl.uniformMatrix4fv(model, false, matrix);
+    gl.bindBuffer(gl.ARRAY_BUFFER, item.b);
+    gl.vertexAttribPointer(pos, 3, gl.FLOAT, false, 24, 0);
+    gl.vertexAttribPointer(color, 3, gl.FLOAT, false, 24, 12);
+    gl.enableVertexAttribArray(pos); gl.enableVertexAttribArray(color);
+    gl.drawArrays(gl.LINES, 0, item.count);
+  }
+  return function render(frame, viewer, space, layer, connected, instruction) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    if (passthrough) gl.clearColor(0,0,0,0);
+    else if (connected) gl.clearColor(.035,.14,.10,1);
+    else gl.clearColor(.17,.045,.045,1);
+    gl.clearDepth(1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.useProgram(program);
+    for (const eye of viewer.views) {
+      const viewport = layer.getViewport(eye);
+      gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
+      gl.uniformMatrix4fv(projection, false, eye.projectionMatrix);
+      gl.uniformMatrix4fv(view, false, eye.transform.inverse.matrix);
+      if (!passthrough) draw(floor, identity);
+      for (const source of frame.session.inputSources) {
+        if (!source.gripSpace) continue;
+        const pose = frame.getPose(source.gripSpace, space);
+        if (pose) draw(axes, pose.transform.matrix);
+      }
+      renderInstruction(eye, instruction);
+    }
+  };
+}
+
+async function startSource() {
+  document.getElementById("source").hidden = false;
+  document.getElementById("monitorLink").href = "/monitor" + query;
+  const button = document.getElementById("enter");
+  const arButton = document.getElementById("enterAR");
+  if (!window.isSecureContext) {
+    statusBox.textContent = "当前页面不是可信 HTTPS 安全上下文，浏览器无法使用 WebXR。";
+    return;
+  }
+  if (!navigator.xr) {
+    statusBox.textContent = "当前浏览器没有提供 WebXR。请在 Quest 自带浏览器中打开。";
+    return;
+  }
+  const [vrSupported, arSupported] = await Promise.all([
+    navigator.xr.isSessionSupported("immersive-vr").catch(() => false),
+    navigator.xr.isSessionSupported("immersive-ar").catch(() => false)
+  ]);
+  function enableButtons() {
+    button.disabled = !vrSupported;
+    arButton.disabled = !arSupported;
+  }
+  if (!vrSupported && !arSupported) {
+    statusBox.textContent = "当前浏览器没有可用的沉浸式 WebXR 模式。";
+    return;
+  }
+  statusBox.textContent = arSupported ? "WebXR 可用，支持透视 AR。" : "WebXR 可用，当前仅支持 VR。";
+  enableButtons();
+  async function startSession(mode) {
+    button.disabled = arButton.disabled = true;
+    let session, socket, reconnectTimer;
+    let ending = false;
+    try {
+      session = await navigator.xr.requestSession(mode, {optionalFeatures: ["local-floor"]});
+      const canvas = document.getElementById("xrCanvas");
+      const gl = canvas.getContext("webgl", {xrCompatible: true, alpha: true, antialias: false});
+      if (!gl) throw new Error("无法创建 WebGL");
+      await gl.makeXRCompatible();
+      const passthrough = mode === "immersive-ar";
+      if (passthrough && session.environmentBlendMode === "opaque") {
+        throw new Error("当前设备未提供可透视的 AR 混合模式");
+      }
+      session.updateRenderState({baseLayer: new XRWebGLLayer(session, gl, {alpha: true})});
+      let kind = "local-floor", space;
+      try { space = await session.requestReferenceSpace(kind); }
+      catch (_) { kind = "local"; space = await session.requestReferenceSpace(kind); }
+      const render = makeRenderer(gl, kind === "local-floor", passthrough);
+      let seq = 0, nextSend = 0, instruction = "";
+      const newReferenceId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)),
+        n => n.toString(16).padStart(2,"0")).join("");
+      let hud = "", hudAt = 0;
+      let referenceId = newReferenceId();
+      function connectSource() {
+        if (ending) return;
+        const current = new WebSocket(socketURL("source"));
+        socket = current;
+        current.onopen = () => { statusBox.textContent = "已连接电脑，正在获取 WebXR 数据。"; };
+        current.onmessage = event => {
+          try {
+            const data = JSON.parse(event.data);
+            if (typeof data.instruction === "string") {
+              instruction = data.instruction;
+              hud = "";
+            }
+            if (typeof data.hud === "string" && data.stream_id === referenceId) {
+              hud = data.hud;
+              hudAt = performance.now();
+            }
+          } catch (_) {}
+        };
+        current.onclose = () => {
+          if (ending || socket !== current) return;
+          statusBox.textContent = "追踪连接断开，正在重新连接。";
+          reconnectTimer = setTimeout(connectSource, 500);
+        };
+      }
+      space.addEventListener("reset", () => {
+        // Coordinate reset invalidates the old stream/calibration. Keep the VR
+        // session open, but force a new unique server stream before resuming.
+        referenceId = newReferenceId();
+        seq = 0;
+        hud = "";
+        instruction = "空间参照已重置，等待重新标定。";
+        if (socket && socket.readyState <= WebSocket.OPEN) socket.close(1000, "Reference reset");
+      });
+      connectSource();
+      session.addEventListener("end", () => {
+        ending = true;
+        clearTimeout(reconnectTimer);
+        if (socket) socket.close();
+        statusBox.textContent = "WebXR 追踪已结束。";
+        enableButtons();
+      }, {once: true});
+      function update(now, frame) {
+        session.requestAnimationFrame(update);
+        const viewer = frame.getViewerPose(space);
+        if (!viewer) return;
+        if (session.visibilityState === "visible" && socket && socket.readyState === WebSocket.OPEN &&
+            socket.bufferedAmount <= 32768 && now >= nextSend) {
+          const period = 1000 / 60;
+          nextSend += (1 + Math.floor((now - nextSend) / period)) * period;
+          const hands = sampleHands(frame, space);
+          socket.send(JSON.stringify({
+            seq: seq++, time_ms: now, buffered_bytes: socket.bufferedAmount, session_mode: mode, reference_space: kind, reference_id: referenceId,
+            head: serializePose(viewer.transform), head_emulated_position: viewer.emulatedPosition, hands
+          }));
+        }
+        render(frame, viewer, space, session.renderState.baseLayer,
+               socket && socket.readyState === WebSocket.OPEN,
+               hud ? (performance.now() - hudAt < 1500 ? hud : "控制状态未更新，请确认电脑端状态") : instruction);
+      }
+      session.requestAnimationFrame(update);
+    } catch (error) {
+      ending = true;
+      clearTimeout(reconnectTimer);
+      if (socket) socket.close();
+      if (session) await session.end().catch(() => {});
+      statusBox.textContent = "启动失败：" + error.message;
+      enableButtons();
+    }
+  }
+  button.onclick = () => startSession("immersive-vr");
+  arButton.onclick = () => startSession("immersive-ar");
+}
+
+if (location.pathname === "/monitor") startMonitor();
+else startSource().catch(error => { statusBox.textContent = error.message; });
+</script>
+</body>
+</html>
