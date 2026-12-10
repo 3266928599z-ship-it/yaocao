@@ -6,6 +6,12 @@ import numpy as np
 
 
 class TrackingQPError(ValueError):
+    def __init__(self, message, *, diagnostics=None):
+        super().__init__(message)
+        self.diagnostics = diagnostics or {}
+
+
+class TrackingQPTimeout(TrackingQPError):
     pass
 
 
@@ -18,7 +24,7 @@ def solve_box(hessian, gradient, lower, upper, deadline):
     active = np.where(x <= lower, -1, np.where(x >= upper, 1, 0))
     for iteration in range(1, 49):
         if perf_counter() >= deadline:
-            raise TrackingQPError("QP 求解超时")
+            raise TrackingQPTimeout("QP 求解超时")
         free = active == 0
         residual = hessian @ x + gradient
         if np.any(free):
@@ -38,8 +44,10 @@ def solve_box(hessian, gradient, lower, upper, deadline):
         violation = np.where(fixed, 0., np.maximum(0., active * residual))
         release = np.argmax(violation)
         if violation[release] <= 1e-8:
-            if perf_counter() >= deadline or not np.isfinite(x).all():
-                raise TrackingQPError("QP 求解超时或结果无效")
+            if not np.isfinite(x).all():
+                raise TrackingQPError("QP 求解结果无效")
+            if perf_counter() >= deadline:
+                raise TrackingQPTimeout("QP 求解超时")
             return x, iteration
         active[release] = 0
     raise TrackingQPError("QP 达到迭代上限")
@@ -65,9 +73,18 @@ def translation_reference(linear, error):
     return linear + 2.5 * correction, direction, catchup
 
 
+def discrete_braking_speed(clearance, period, speed_step):
+    # Over n ticks, including the command being chosen, distance is
+    # period * (n * speed - speed_step * n * (n - 1) / 2).
+    travel_per_tick = np.maximum(0., clearance) / period
+    steps = np.floor(np.sqrt(.25 + 2. * travel_per_tick / speed_step) + .5)
+    return travel_per_tick / steps + .5 * speed_step * (steps - 1.)
+
+
 def tracking_step(jacobian, twist, previous, acceleration, command, measured,
                   joint_limits, *, period, max_speed, requested_speed, max_accel, jerk_scale,
-                  rotation_only, deadline, measured_velocity=None, direction=None, previous_envelope=None):
+                  rotation_only, deadline, measured_velocity=None, direction=None,
+                  previous_envelope=None, reserve_braking=True):
     """Return a velocity in deg/s. The input Jacobian uses radians."""
     if not all(np.isfinite(value).all() for value in
                (jacobian, twist, previous, acceleration, command, measured)):
@@ -75,24 +92,29 @@ def tracking_step(jacobian, twist, previous, acceleration, command, measured,
     gap = command - measured
     if np.any(np.abs(gap) > 1.):
         raise TrackingQPError("上一指令与实测关节相差超过 1°")
-    # Slow down in the direction of the approaching feedback boundary.
-    # Preserve reachable braking when the preferred envelope changes abruptly.
-    accel_lo = previous - max_accel * period
-    accel_hi = previous + max_accel * period
-    def braking_speed(clearance):
-        # v*T + v²/(2*a) <= clearance reserves a tick plus braking distance
-        # even if the measured position does not advance on the next tick.
-        advance = max_accel * period
-        return np.sqrt(advance ** 2 + 2. * max_accel * np.maximum(0., clearance)) - advance
+    speed_step = max_accel * period
+    accel_lo = previous - speed_step
+    accel_hi = previous + speed_step
+    if reserve_braking:
+        # Reserve the entire stop against the latest feedback position.
+        # Any subsequent feedback movement is accounted for on the next tick.
+        feedback_lo = discrete_braking_speed(.95 + gap, period, speed_step)
+        feedback_hi = discrete_braking_speed(.95 - gap, period, speed_step)
+        brake_lo = -np.minimum(feedback_lo, discrete_braking_speed(joint_limits + command, period, speed_step))
+        brake_hi = np.minimum(feedback_hi, discrete_braking_speed(joint_limits - command, period, speed_step))
+    else:
+        # Preserve the original envelope for the qp-baseline comparison.
+        def braking_speed(clearance):
+            return np.sqrt(speed_step ** 2 + 2. * max_accel * np.maximum(0., clearance)) - speed_step
 
-    # Give credit only to observed movement toward the command. Hard bounds
-    # below still use the present measured position, with no prediction.
-    following = np.zeros(6) if measured_velocity is None else np.where(
-        measured_velocity * gap > 0., np.clip(measured_velocity, -max_speed, max_speed) * .65, 0.)
-    feedback_lo = braking_speed(.95 + gap) + np.maximum(0., -following)
-    feedback_hi = braking_speed(.95 - gap) + np.maximum(0., following)
-    preferred_lo = -np.minimum(requested_speed, np.minimum(feedback_lo, braking_speed(joint_limits + command)))
-    preferred_hi = np.minimum(requested_speed, np.minimum(feedback_hi, braking_speed(joint_limits - command)))
+        following = np.zeros(6) if measured_velocity is None else np.where(
+            measured_velocity * gap > 0., np.clip(measured_velocity, -max_speed, max_speed) * .65, 0.)
+        feedback_lo = braking_speed(.95 + gap) + np.maximum(0., -following)
+        feedback_hi = braking_speed(.95 - gap) + np.maximum(0., following)
+        brake_lo = -np.minimum(feedback_lo, braking_speed(joint_limits + command))
+        brake_hi = np.minimum(feedback_hi, braking_speed(joint_limits - command))
+    preferred_lo = np.maximum(-requested_speed, brake_lo)
+    preferred_hi = np.minimum(requested_speed, brake_hi)
     if previous_envelope is not None:
         recovery_step = .5 * max_accel * period
         preferred_lo = np.maximum(preferred_lo, previous_envelope[0] - recovery_step)
@@ -103,6 +125,24 @@ def tracking_step(jacobian, twist, previous, acceleration, command, measured,
     upper = np.minimum.reduce([np.full(6, max_speed), accel_hi,
                               np.maximum(preferred_hi, accel_lo),
                               (joint_limits - command) / period, (1. - gap) / period])
+    if reserve_braking:
+        lower = np.maximum(lower, brake_lo)
+        upper = np.minimum(upper, brake_hi)
+    conflict = lower > upper + 1e-9
+    if np.any(conflict):
+        raise TrackingQPError("速度、加速度与反馈余量约束无可行交集", diagnostics={
+            "conflicting_joints": (np.flatnonzero(conflict) + 1).tolist(),
+            "conflicting_directions": np.select(
+                [previous[conflict] > 0., previous[conflict] < 0.], ["positive", "negative"],
+                default="undetermined").tolist(),
+            "feedback_gap_deg": gap.tolist(),
+            "velocity_lower_deg_s": lower.tolist(),
+            "velocity_upper_deg_s": upper.tolist(),
+            "braking_lower_deg_s": brake_lo.tolist(),
+            "braking_upper_deg_s": brake_hi.tolist(),
+        })
+    # An exact stop can give equal bounds that differ only by rounding.
+    lower = np.minimum(lower, upper)
     weight = np.array([8. if rotation_only else 1.] * 3 + [1.] * 3)
     scale = weight / np.array([100.] * 3 + [np.deg2rad(60.)] * 3)
     task = jacobian * (np.pi / 180.) * scale[:, None]
@@ -131,6 +171,8 @@ def tracking_step(jacobian, twist, previous, acceleration, command, measured,
         "velocity_deg_s": velocity.tolist(),
         "desired_twist_mm_rad_s": twist.tolist(),
         "feedback_gap_deg": gap.tolist(),
+        "braking_lower_deg_s": brake_lo.tolist(),
+        "braking_upper_deg_s": brake_hi.tolist(),
         "velocity_lower_deg_s": lower.tolist(),
         "velocity_upper_deg_s": upper.tolist(),
         "active_lower_joints": (np.flatnonzero(np.isclose(velocity, lower, atol=1e-6)) + 1).tolist(),

@@ -25,7 +25,7 @@ from websockets.exceptions import WebSocketException
 
 from nova2_gripper import GripperCalibrationError, tool_session
 from nova2_kinematics import IKConvergenceError, Nova2Kinematics, rpy_matrix, rotation_angle, rotation_vector
-from nova2_tracking_qp import TrackingQPError, bounded_vector, tracking_step, translation_reference
+from nova2_tracking_qp import TrackingQPError, TrackingQPTimeout, discrete_braking_speed, bounded_vector, tracking_step, translation_reference
 from nova2_feedback_v4 import ROBOT_IP, FEEDBACK_PORT, receive_frame, parse_frame, safety_bits
 from nova2_ros2_ws.nova2_v4_dashboard import Dashboard, DashboardRejected
 from quest_webxr_server import validate_frame
@@ -876,6 +876,7 @@ class NovaBackend:
         self.last_joint = frame["QActual"].copy()
         self.last_wrist_error = None
         self.qp_envelope = None
+        self.last_qp_was_brake = False
         self.qp_previous_feedback = None
         return tcp
 
@@ -957,9 +958,34 @@ class NovaBackend:
         raise LocalIKBlocked(f"当前方向未找到可执行的局部步长。最近行程端为 J{axis+1}，"
                              f"实测 {actual[axis]:.2f}°，余量 {remaining[axis]:.2f}°。")
 
+    def check_timeout_brake(self, goal, frame, pin_target):
+        actual = frame["QActual"]
+        command = self.last_joint
+        velocity = (goal - command) / PERIOD_S
+        gap = command - actual
+        limits = np.asarray(LIMITS)
+        direction = np.sign(velocity)
+        clearance = np.minimum(.95 - direction * gap, limits - direction * command)
+        cap = discrete_braking_speed(clearance, PERIOD_S, ADAPTIVE_ACCEL_DEG_S2 * PERIOD_S)
+        if (not np.isfinite(goal).all() or np.any(np.abs(gap) > 1.)
+                or np.any(np.abs(goal - actual) > 1.) or np.any(np.abs(goal) > limits)
+                or np.any(np.abs(velocity) > np.minimum(cap, self.config.qp_speed_deg_s) + 1e-9)):
+            raise HandTargetRejected("超时减速候选超出关节或反馈制动余量")
+        position, _ = self.kinematics.forward(goal)
+        self.config.check_workspace(position)
+        if pin_target is not None:
+            origin, _ = self.kinematics.forward(actual)
+            predicted = frame["ToolVectorActual"][:3] + position - origin
+            if not np.linalg.norm(predicted - pin_target) <= QP_PIN_TOLERANCE_MM:
+                raise HandTargetRejected("超时减速候选超出定点转腕容差")
+
     def solve_tracking_qp(self, pose, pose_filter, *, rotation_only, clipped):
         started = time.perf_counter()
-        self.qp_diagnostics = {"status": "started"}
+        stages = {}
+        brake = None
+        stage, stage_start = "feedback_check", started
+        self.qp_diagnostics = {"status": "started", "stage_ms": stages,
+                               "budget_ms": QP_BUDGET_S * 1000.}
         self.local_ik_step_mm = self.local_ik_backtracks = None
         try:
             frame = self.check_ready()
@@ -969,14 +995,23 @@ class NovaBackend:
             current = frame["ToolVectorActual"]
             command = self.last_joint
             stamp = int(frame["TimeStamp"])
+            self.qp_diagnostics["solve_feedback_stamp"] = stamp
+            enhanced = self.config.tracking_controller == "qp"
             measured_velocity = None
-            if self.qp_previous_feedback is not None:
+            if not enhanced and self.qp_previous_feedback is not None:
                 previous_stamp, previous_actual = self.qp_previous_feedback
                 dt = (stamp - previous_stamp) / 1000.
                 if 0.005 <= dt <= 0.060:
                     measured_velocity = (actual - previous_actual) / dt
-            self.qp_previous_feedback = stamp, actual.copy()
+            if not enhanced:
+                self.qp_previous_feedback = stamp, actual.copy()
+            at = time.perf_counter()
+            stages[stage] = (at - stage_start) * 1000.
+            stage, stage_start = "kinematics_jacobian", at
             position, _, jacobian = self.kinematics.forward_with_jacobian(actual)
+            at = time.perf_counter()
+            stages[stage] = (at - stage_start) * 1000.
+            stage, stage_start = "tracking_reference", at
             relative = rpy_matrix(pose[3:]) @ rpy_matrix(current[3:]).T
             if self.config.continuous_wrist:
                 angle_error = wrist_error_vector(relative, self.last_wrist_error)
@@ -995,7 +1030,6 @@ class NovaBackend:
                 linear[:] = 0.
             if "转腕上限" in clipped:
                 angular[:] = 0.
-            enhanced = self.config.tracking_controller == "qp"
             error = pose[:3] - current[:3]
             direction = None
             catchup = 0.
@@ -1028,13 +1062,24 @@ class NovaBackend:
             ceiling = self.config.qp_speed_deg_s if enhanced else self.config.adaptive_max_joint_speed_deg_s
             activity = pose_filter.activity[1] if rotation_only else max(pose_filter.activity)
             requested = base + (ceiling - base) * max(activity, catchup)
+            at = time.perf_counter()
+            stages[stage] = (at - stage_start) * 1000.
+            stage, stage_start = "qp_solve", at
+            if enhanced and not self.last_qp_was_brake:
+                delta = ADAPTIVE_ACCEL_DEG_S2 * PERIOD_S ** 2
+                brake = command + (self.previous_step - np.clip(self.previous_step, -delta, delta))
+            if enhanced and self.last_qp_was_brake:
+                requested = min(requested, base)
             speed, diagnostics = tracking_step(
                 jacobian, twist, self.previous_step / PERIOD_S, self.previous_acceleration,
                 command, actual, np.asarray(LIMITS), period=PERIOD_S, max_speed=ceiling,
                 requested_speed=requested, max_accel=ADAPTIVE_ACCEL_DEG_S2,
                 jerk_scale=TRACKING_JERK_DEG_S3, rotation_only=rotation_only,
                 deadline=started + QP_BUDGET_S, measured_velocity=measured_velocity, direction=direction,
-                previous_envelope=self.qp_envelope if enhanced else None)
+                previous_envelope=self.qp_envelope if enhanced else None, reserve_braking=enhanced)
+            at = time.perf_counter()
+            stages[stage] = (at - stage_start) * 1000.
+            stage, stage_start = "candidate_tcp_check", at
             self.qp_diagnostics.update(diagnostics, requested_speed_deg_s=float(requested),
                                        catchup_fraction=float(catchup), hard_limit_deg_s=ceiling)
             goal = command + speed * PERIOD_S
@@ -1046,33 +1091,69 @@ class NovaBackend:
                 if np.linalg.norm(predicted - pose[:3]) > QP_PIN_TOLERANCE_MM:
                     raise TrackingQPError("定点转腕候选位置漂移超过 2 mm")
             if time.perf_counter() - started >= QP_BUDGET_S:
-                raise TrackingQPError("QP 控制计算超时")
+                raise TrackingQPTimeout("QP 控制计算超时")
             self.qp_diagnostics["status"] = "solved"
             return goal
         except (ValueError, np.linalg.LinAlgError) as exc:
+            if isinstance(exc, TrackingQPTimeout) and brake is not None:
+                pin = pose[:3].tolist() if rotation_only else None
+                try:
+                    self.check_timeout_brake(brake, frame, pin)
+                except ValueError as invalid:
+                    self.qp_diagnostics.update(status="rejected", reason=str(invalid))
+                    raise HandTargetRejected(str(invalid)) from invalid
+                # Discard diagnostics of the unsent normal candidate.
+                self.qp_diagnostics = {"status": "timeout_brake", "reason": str(exc),
+                                       "stage_ms": stages, "budget_ms": QP_BUDGET_S * 1000.,
+                                       "solve_feedback_stamp": stamp, "pin_target": pin,
+                                       "requested_speed_deg_s": float(np.max(np.abs(brake-command)) / PERIOD_S)}
+                return brake
+            if isinstance(exc, TrackingQPError):
+                self.qp_diagnostics.update(exc.diagnostics)
             self.qp_diagnostics.update(status="rejected", reason=str(exc))
             raise HandTargetRejected(f"QP 跟随停止：{exc}") from exc
         finally:
-            self.qp_diagnostics["compute_ms"] = (time.perf_counter() - started) * 1000.
+            at = time.perf_counter()
+            stages[stage] = (at - stage_start) * 1000.
+            self.qp_diagnostics["compute_ms"] = (at - started) * 1000.
 
     def send_tracking_qp(self, goal, still_active, *, deadline):
-        frame = self.check_ready()
-        if not still_active():
-            return False
-        if (np.any(np.abs(goal - frame["QActual"]) > 1. + 1e-9)
-                or np.any(np.abs(goal) > np.asarray(LIMITS) + 1e-9)
-                or time.monotonic() >= deadline):
-            self.qp_diagnostics.update(status="rejected", reason="发送前反馈余量、关节限位或周期检查失败")
-            raise HandTargetRejected(self.qp_diagnostics["reason"])
+        started = time.perf_counter()
+        try:
+            frame = self.check_ready()
+            self.qp_diagnostics["send_feedback_stamp"] = int(frame["TimeStamp"])
+            braking = self.qp_diagnostics.get("status") == "timeout_brake"
+            if braking:
+                try:
+                    self.check_timeout_brake(goal, frame, self.qp_diagnostics["pin_target"])
+                except ValueError as exc:
+                    self.qp_diagnostics.update(status="rejected", reason=str(exc))
+                    raise HandTargetRejected(str(exc)) from exc
+            if not still_active():
+                return False
+            excess_gap = np.any(np.abs(goal - frame["QActual"]) > 1. + 1e-9)
+            excess_joint = np.any(np.abs(goal) > np.asarray(LIMITS) + 1e-9)
+        finally:
+            self.qp_diagnostics.setdefault("stage_ms", {})["pre_send_check"] = (time.perf_counter() - started) * 1000.
         movement = goal - self.last_joint
+        remaining = deadline - time.monotonic()
+        self.qp_diagnostics["send_deadline_remaining_ms"] = remaining * 1000.
+        if excess_gap or excess_joint or remaining <= 0.:
+            reason = ("发送前反馈差超过 1°" if excess_gap else
+                      "发送前目标超出关节行程" if excess_joint else "超出本周期发送截止")
+            self.qp_diagnostics.update(status="rejected", reason=reason)
+            raise HandTargetRejected(reason)
         self.sent_motion = True
         self.robot.ServoJ(*goal, t=PERIOD_S)
+        self.last_qp_was_brake = braking
+        if braking:
+            self.qp_envelope = None
         if "preferred_lower_deg_s" in self.qp_diagnostics:
             self.qp_envelope = (np.asarray(self.qp_diagnostics["preferred_lower_deg_s"]),
                                 np.asarray(self.qp_diagnostics["preferred_upper_deg_s"]))
         self.qp_diagnostics["sent_velocity_deg_s"] = (movement / PERIOD_S).tolist()
         self.last_speed_limit = self.qp_diagnostics["requested_speed_deg_s"]
-        self.last_motion_limits = ["qp"]
+        self.last_motion_limits = ["timeout_brake" if braking else "qp"]
         self.previous_acceleration = (movement - self.previous_step) / PERIOD_S ** 2
         self.previous_step = movement
         self.last_joint = goal
@@ -1228,6 +1309,7 @@ class NovaBackend:
         self.previous_acceleration = np.zeros(6)
         self.last_wrist_error = None
         self.qp_envelope = None
+        self.last_qp_was_brake = False
         self.qp_previous_feedback = None
         print(f"触发停止：{reason}。29999 Stop() 已应答，30004 已观察到连续停稳。", flush=True)
 
@@ -1322,6 +1404,10 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
             ik = None
             sent = None
             qp_tick = False
+            qp_finished_at = None
+            input_block_reason = None
+            input_epoch_before = planner.control_epoch
+            latest = snapshot
             try:
                 action = planner.update(snapshot, get_tcp, feedback=feedback)
                 if action.kind == "base" and backend:
@@ -1348,6 +1434,8 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
             except BaseJogLimit as exc:
                 action = planner.reset(f"{exc} 将摇杆回中后可向反方向拨动。", kind="reclutch")
             except HandTargetRejected as exc:
+                if qp_tick:
+                    qp_finished_at = time.monotonic()
                 instruction = "请将摇杆回中。" if planner.jog_axis else "请松开右扳机，再按住重新对齐。"
                 action = planner.reset(f"{exc} {instruction}", kind="reclutch")
             if live and tracked and was_engaged and action.kind == "lost":
@@ -1361,7 +1449,6 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
                 jogging = action.kind in ("base", "lift")
                 original_epoch = snapshot.get("control_epoch")
                 original_stream = snapshot["stream_id"]
-                latest = snapshot
                 def still_active():
                     nonlocal latest
                     latest = receiver.latest()
@@ -1382,15 +1469,20 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
                 try:
                     if qp_tick:
                         accepted = backend.send_tracking_qp(ik, still_active, deadline=now + PERIOD_S)
+                        qp_finished_at = time.monotonic()
                     else:
                         accepted = backend.servo(ik, still_active, **options)
                 except HandTargetRejected as exc:
+                    if qp_tick:
+                        qp_finished_at = time.monotonic()
                     action = planner.reset(f"{exc}。请松开扳机后重新对齐。", kind="reclutch")
                     stop(action.reason)
                     was_engaged = False
                     accepted = None
                 if accepted is False:
                     hand, reason = check_hand_input(latest, True)
+                    input_block_reason = reason or (
+                        "手柄控制会话已中断" if latest.get("control_epoch") != original_epoch else None)
                     if hand is None:
                         action = planner.reset(f"求解期间右手柄追踪失效。{reason} 恢复后先松开扳机及 A/B。")
                     elif (latest["stream_id"] != original_stream
@@ -1402,6 +1494,7 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
                         action = planner.reset("摇杆或按键已变化，松开按键并将摇杆回中。", kind="release")
                     else:
                         action = planner.reset("求解期间" + trigger_release_reason(hand["buttons"][0]), kind="release")
+                    input_block_reason = input_block_reason or action.reason
                     stop(action.reason)
                     was_engaged = False
                 elif accepted:
@@ -1448,12 +1541,23 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
             if diagnostics:
                 frame = (snapshot or {}).get("frame") or {}
                 hand = (frame.get("hands") or {}).get("right") or {}
+                latest_frame = (latest or {}).get("frame") or {}
+                latest_hand = (latest_frame.get("hands") or {}).get("right") or {}
+                buttons = latest_hand.get("buttons") or ()
+                trigger = buttons[0] if buttons else {}
+                if input_block_reason is None and input_epoch_before is not None and input_epoch_before != planner.control_epoch:
+                    input_block_reason = "手柄控制会话已中断"
+                if input_block_reason is None and action.kind == "lost":
+                    input_block_reason = action.reason
                 def values(arr):
                     return None if arr is None else np.asarray(arr).tolist()
                 diagnostics.record(pose_filter=planner.config.pose_filter, seq=frame.get("seq"), stream=(snapshot or {}).get("stream_id"),
                     quest_time_ms=frame.get("time_ms"), quest_buffered_bytes=frame.get("buffered_bytes"),
                     received_monotonic=(snapshot or {}).get("received_monotonic"),
                     adopted_monotonic=adopted_at, hand_velocity_m_s=(snapshot or {}).get("hand_velocity_m_s"),
+                    control_epoch=planner.control_epoch, trigger_seq=latest_frame.get("seq"),
+                    trigger_pressed=trigger.get("pressed"), trigger_value=trigger.get("value"),
+                    input_block_reason=input_block_reason,
                     reference_space=frame.get("reference_space"), rotation_only=planner.rotation_only,
                     action=action.kind, reason=action.reason, hand_pose=hand.get("pose"),
                     target_tcp=values(action.target), ik_deg=values(ik), sent_joint_deg=values(sent),
@@ -1465,7 +1569,7 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
                     actual_joint_deg=values(feedback["QActual"]) if feedback is not None else None,
                     feedback_stamp=int(feedback["TimeStamp"]) if feedback is not None else None,
                     tracking_qp=backend.qp_diagnostics if qp_tick else None,
-                    control_compute_ms=(time.monotonic() - now) * 1000. if qp_tick else None)
+                    control_compute_ms=(qp_finished_at - now) * 1000. if qp_finished_at is not None else None)
             if action.kind != "idle" and (action.kind != previous_kind
                                            or (action.kind in ("pose", "base", "lift") and now-previous_print >= 0.4)
                                            or action.kind == "gripper"):
