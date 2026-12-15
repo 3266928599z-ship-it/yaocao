@@ -84,7 +84,7 @@ def discrete_braking_speed(clearance, period, speed_step):
 def tracking_step(jacobian, twist, previous, acceleration, command, measured,
                   joint_limits, *, period, max_speed, requested_speed, max_accel, jerk_scale,
                   rotation_only, deadline, measured_velocity=None, direction=None,
-                  previous_envelope=None, reserve_braking=True):
+                  previous_envelope=None, reserve_braking=True, jerk_weight=1.):
     """Return a velocity in deg/s. The input Jacobian uses radians."""
     if not all(np.isfinite(value).all() for value in
                (jacobian, twist, previous, acceleration, command, measured)):
@@ -160,7 +160,7 @@ def tracking_step(jacobian, twist, previous, acceleration, command, measured,
     # Penalize acceleration and jerk in normalized units; damping also keeps
     # the problem positive definite near singular configurations.
     smooth = .05 / (max_accel * period) ** 2
-    jerk = .015 / (jerk_scale * period ** 2) ** 2
+    jerk = .015 * jerk_weight / (jerk_scale * period ** 2) ** 2
     hessian = task.T @ task + (smooth + jerk + .0001) * np.eye(6)
     gradient = -task.T @ target - smooth * previous - jerk * (previous + period * acceleration)
     velocity, iterations = solve_box(hessian, gradient, lower, upper, deadline)

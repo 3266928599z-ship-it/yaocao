@@ -32,15 +32,16 @@
   ],
   "workspace_max_mm": [
     550.0,
-    500.0
+    550.0
   ],
   "tool_index": 0,
   "max_joint_speed_deg_s": 6.0,
-  "rotation_only_joint_speed_deg_s": 6.0,
+  "rotation_only_joint_speed_deg_s": 8.0,
   "adaptive_tracking": true,
   "velocity_following": true,
   "tracking_controller": "qp",
   "qp_speed_deg_s": 30.0,
   "adaptive_max_joint_speed_deg_s": 20.0,
-  "servo_validated": true
+  "servo_validated": true,
+  "j1_jog_speed_deg_s": 8.0
 }

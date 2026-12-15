@@ -15,7 +15,7 @@ CALIBRATION_DIR = Path(__file__).resolve().parent / "data"
 CALIBRATION_MAX_STEP_RAW = 100
 WORKING_STROKE = 710 - 450  # 此台夹爪此前已标定的工作行程，单位为原始计数。
 HOLD_TRAVEL_PER_S = 0.50
-HOLD_UPDATE_S = 0.10
+HOLD_UPDATE_S = 0.05
 HOLD_MAX_LEAD_RAW = 15
 HOLD_SPEED_PERCENT = 30
 HOLD_STEP_TIMEOUT_S = 2.0
@@ -23,6 +23,10 @@ HOLD_STEP_TIMEOUT_S = 2.0
 
 class GripperCalibrationError(ValueError):
     """A gripper request was rejected before any motion command."""
+
+
+class GripperUninitialized(ValueError):
+    """The device has no valid position reference."""
 
 
 def working_limits(closed, stroke):
@@ -122,8 +126,8 @@ class Gripper:
 
     def status(self):
         initialized, grip, actual = self.read_block(INIT_STATE, 3)
-        # This controller returned FFFF while homing. It supplies no usable position in this frame.
-        if (initialized, grip, actual) == (2, 0, 0xFFFF):
+        # The controller can return an out-of-range position while actively homing.
+        if initialized == 2 and grip == 0 and actual > 1000:
             return initialized, grip, None
         if initialized not in (0, 1, 2) or grip not in range(4) or not 0 <= actual <= 1000:
             raise ValueError(f"夹爪反馈超出预期范围：{initialized}, {grip}, {actual}")
@@ -135,7 +139,7 @@ class Gripper:
             print(unreferenced_text(actual))
             return
         if actual is None:
-            print("夹爪正在寻位，位置反馈暂不可用（原始 0xFFFF）。请等到停稳后再查看。")
+            print("夹爪正在寻位，位置反馈暂不可用。请等到停稳后再查看。")
             return
         try:
             limits = self.limits() if init == 1 and self.read(DIRECTION) == 1 else None
@@ -173,7 +177,7 @@ class Gripper:
         state = self.status()
         init, grip, actual = state
         if init == 0 and not homing:
-            raise ValueError(unreferenced_text(actual))
+            raise GripperUninitialized(unreferenced_text(actual))
         if init == 2 or grip == 0 or self.read(INIT) != 0:
             raise ValueError("夹爪正在初始化或运动，请等到停稳。")
         fault = self.read(FAULT)
@@ -219,7 +223,7 @@ class Gripper:
             if self.read(FAULT) or self.read(DIRECTION) != 1:
                 raise ValueError("寻位反馈异常，请现场核实。")
             if actual is None and not reported_missing_position:
-                print("已观察到寻位过程（位置 0xFFFF），正在等待有效的闭合位置。", flush=True)
+                print("夹爪正在寻位，等待有效的闭合位置。", flush=True)
                 reported_missing_position = True
             if process or init != 1 or grip == 0 or actual != before[2]:
                 seen_start = True
@@ -239,6 +243,15 @@ class Gripper:
         self.save_reference(actual, stroke)
 
     def move_while_held(self, *, opening, still_active):
+        steps = self.hold_steps(opening=opening, still_active=still_active)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as finished:
+                return finished.value
+            time.sleep(HOLD_UPDATE_S)
+
+    def hold_steps(self, *, opening, still_active):
         """Advance one nearby target at a time while the selected button stays held."""
         try:
             limits = self.limits()
@@ -246,18 +259,20 @@ class Gripper:
             raise GripperCalibrationError(str(exc)) from exc
         if limits is None:
             raise GripperCalibrationError(f"缺少夹爪行程标定文件：{self.path}。")
-        state = self.idle_state()
+        try:
+            state = self.idle_state()
+        except GripperUninitialized as exc:
+            raise GripperCalibrationError(str(exc)) from exc
         closed, opened = limits
         if not closed <= state[2] <= opened:
             raise GripperCalibrationError(f"夹爪原始位置 {state[2]} 超出工作范围 {closed}–{opened}。")
         endpoint = opened if opening else closed
         at_limit = f"夹爪已到工作{'张开' if opening else '闭合'}端（目标原始位置 {endpoint}）。"
-        contact = "夹爪检测到夹持，停止继续闭合。"
         released = "夹爪点动已停止。"
         if state[2] == endpoint:
             return at_limit
         if not opening and state[1] == 2:
-            return contact
+            return f"夹爪检测到夹持，停止继续闭合。开始前夹持状态已为 2，实际位置 {state[2]}。"
         if not still_active():
             return released
         self._set_register(FORCE, 20)
@@ -283,7 +298,7 @@ class Gripper:
             if init != 1 or not closed <= actual <= opened or self.read(FAULT):
                 raise ValueError("夹爪反馈、初始化状态或故障状态异常。")
             if not opening and grip == 2:
-                return contact
+                return f"夹爪检测到夹持，停止继续闭合。夹持状态 2，实际位置 {actual}。"
             if grip == 3 and previous_grip != 3 and not opening:
                 raise ValueError("夹爪报告物体掉落。")
             previous_grip = grip
@@ -294,9 +309,10 @@ class Gripper:
                         return at_limit
                     pending = None
                 elif now >= step_deadline:
-                    raise ValueError("未能在限时内确认夹爪步进完成。")
+                    raise ValueError(f"未能在限时内确认夹爪步进完成。"
+                                     f"目标 {pending}，实际 {actual}，夹持状态 {grip}。")
                 else:
-                    time.sleep(HOLD_UPDATE_S)
+                    yield "waiting_feedback"
                     continue
             if actual == endpoint:
                 return at_limit
@@ -310,7 +326,7 @@ class Gripper:
                 step = int(remainder)
                 remainder -= step
                 if step == 0:
-                    time.sleep(HOLD_UPDATE_S)
+                    yield "waiting_update"
                     continue
                 advance = min(step, HOLD_MAX_LEAD_RAW, abs(endpoint - actual))
                 target = actual + direction * advance
@@ -321,7 +337,7 @@ class Gripper:
                     raise ValueError("夹爪步进目标未获确认。")
                 pending = target
                 step_deadline = time.monotonic() + HOLD_STEP_TIMEOUT_S
-            time.sleep(HOLD_UPDATE_S)
+            yield "waiting_feedback" if pending is not None else "waiting_update"
 
     def calibrate_opening(self, closed):
         working_limits(closed, 1)

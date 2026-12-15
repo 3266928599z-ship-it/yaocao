@@ -8,3 +8,6 @@ __pycache__/
 .env.*
 *.jsonl
 /analysis/
+
+/logs/
+/data/pgc_closed_reference_*.json

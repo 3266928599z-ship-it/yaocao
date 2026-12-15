@@ -61,6 +61,18 @@ class TeleopTests(unittest.TestCase):
     def update(self, seq, **kwargs):
         return self.planner.update(sample(seq, **kwargs), self.tcp)
 
+    def test_stick_tolerance_matches_server(self):
+        from quest_webxr_server import held_control
+        for axis, x, y in (("base", .7, .6), ("lift", .6, .7)):
+            self.update(0, axes=[0, 0, 0, 0])
+            tilted = sample(1, axes=[0, 0, x, y])
+            self.assertEqual(held_control(tilted["frame"]), (axis, True))
+            self.assertEqual(self.planner.update(tilted, self.tcp).kind, axis)
+            diagonal = sample(2, axes=[0, 0, .7, .68])
+            self.assertIsNone(held_control(diagonal["frame"]))
+            self.assertEqual(self.planner.update(diagonal, self.tcp).kind, "release")
+            self.planner = TeleopPlanner(self.config, strict=True)
+
     def test_coalesced_trigger_release_prevents_continued_motion(self):
         for seq in range(2):
             self.planner.update(dict(sample(seq, trigger=bool(seq)), control_epoch=0), self.tcp)
@@ -103,7 +115,7 @@ class TeleopTests(unittest.TestCase):
         socket = AsyncMock()
         socket.recv.side_effect = snapshots
         with (patch("nova2_teleop.ssl.create_default_context") as tls,
-              patch("nova2_teleop.connect", AsyncMock(side_effect=[TimeoutError(), socket])) as opening,
+              patch("core.receiver.connect", AsyncMock(side_effect=[TimeoutError(), socket])) as opening,
               patch("builtins.print")):
             with InputReceiver("https://example.test:8443/monitor?k=test", "cert") as receiver:
                 self.assertEqual(receiver.latest(), {"connected": False, "frame": None})
@@ -117,7 +129,7 @@ class TeleopTests(unittest.TestCase):
         socket = AsyncMock()
         socket.send.side_effect = asyncio.TimeoutError()
         with (patch("nova2_teleop_calibrate.ssl.create_default_context"),
-              patch("nova2_teleop.connect", AsyncMock(side_effect=[asyncio.TimeoutError(),
+              patch("core.receiver.connect", AsyncMock(side_effect=[asyncio.TimeoutError(),
                     asyncio.TimeoutError(), socket])) as opening,
               patch("builtins.print"),
               headset_instructions("https://example.test:8443/monitor?k=test", "cert") as notify):
@@ -156,6 +168,22 @@ class TeleopTests(unittest.TestCase):
         self.assertEqual(self.update(9, a=True).kind, "release")
         self.assertEqual(self.update(10, a=True).kind, "idle")
 
+    def test_base_advances_on_fresh_held_frame_and_discards_expired_rate(self):
+        with patch("nova2_teleop.time.monotonic", return_value=10.) as clock:
+            self.update(0, axes=[0., 0., 0., 0.])
+            held = sample(1, axes=[0., 0., -1., 0.])
+            self.assertEqual(self.planner.update(held, self.tcp).kind, "base")
+            self.assertAlmostEqual(self.planner.j1_velocity, .9)
+            clock.return_value = 10.09
+            tick = self.planner.update(held, self.tcp)
+            self.assertEqual(tick.kind, "base")
+            self.assertAlmostEqual(tick.j1_dt, .03)
+            self.assertAlmostEqual(self.planner.j1_velocity, 1.8)
+            clock.return_value = 10.21
+            self.assertEqual(self.planner.update(held, self.tcp).kind, "lost")
+            self.assertEqual(self.planner.j1_velocity, 0.)
+            self.assertEqual(self.update(2, axes=[0., 0., -1., 0.]).kind, "idle")
+
     def test_thumbstick_requires_neutral_and_uses_standard_axes(self):
         def stick(seq, x, **kwargs):
             return self.update(seq, axes=[1., -1., x, .03], **kwargs)
@@ -164,7 +192,7 @@ class TeleopTests(unittest.TestCase):
         left = stick(2, -.6)
         self.assertEqual(left.kind, "base")
         self.assertAlmostEqual(left.j1_speed, 1.5)
-        self.assertEqual(stick(2, -.6).kind, "idle")  # duplicate frame
+        self.assertEqual(stick(2, -.6).kind, "base")  # fresh held stick, same Quest frame
         self.assertEqual(stick(3, -1.).j1_speed, 3.)
         self.tcp.assert_called_once()
         self.assertEqual(stick(4, 0.).kind, "release")
@@ -286,7 +314,8 @@ class TeleopTests(unittest.TestCase):
                 receiver.latest.side_effect = [snap(0, center), snap(1), snap(1), snap(2), finish,
                                                snap(4), KeyboardInterrupt()]
                 events = []
-                def send(ik, active, *, rotation_only):
+                def send(ik, active, *, rotation_only, base_jog=False):
+                    self.assertEqual(base_jog, axis == "base")
                     self.assertFalse(rotation_only)
                     if not active():
                         return False
@@ -387,7 +416,8 @@ class TeleopTests(unittest.TestCase):
         self.assertEqual(rows[-2]["actual_joint_deg"], [0.] * 6)
         self.assertIsNone(rows[-2]["sent_joint_deg"])
         self.assertEqual(rows[-2]["local_ik_step_mm"], .25)
-        self.assertEqual(rows[-1], {"dropped": 0})
+        self.assertEqual(rows[-1]["dropped"], 0)
+        self.assertIn("summary", rows[-1])
 
     def test_blocked_direction_requires_release_and_new_anchor(self):
         receiver, backend = Mock(), Mock()
@@ -438,7 +468,7 @@ class TeleopTests(unittest.TestCase):
                 gripper = Mock()
                 gripper.move_while_held.return_value = "夹爪已到工作张开端。"
                 gripper.move_while_held.side_effect = error
-                with (patch("nova2_teleop.tool_session", return_value=nullcontext(gripper)),
+                with (patch("core.control_loop.tool_session", return_value=nullcontext(gripper)),
                       patch("nova2_teleop.time.sleep"), patch("builtins.print") as log,
                       self.assertRaises(KeyboardInterrupt)):
                     run_loop(receiver, TeleopPlanner(self.config, strict=True), backend)
@@ -641,9 +671,9 @@ class TeleopTests(unittest.TestCase):
                 [cx*cy*cz+sx*sy*sz, sx*cy*cz-cx*sy*sz, cx*sy*cz+sx*cy*sz, cx*cy*sz-sx*sy*cz]))
         measure(*start)
         with ExitStack() as stack:
-            feedback = stack.enter_context(patch("nova2_teleop.RobotFeedback"))
+            feedback = stack.enter_context(patch("robot.backend.RobotFeedback"))
             feedback.return_value.__enter__.return_value.latest.return_value = frame
-            dashboard = stack.enter_context(patch("nova2_teleop.TeleopDashboard"))
+            dashboard = stack.enter_context(patch("robot.backend.TeleopDashboard"))
             dashboard.return_value.ServoJ.side_effect = measure
             backend = NovaBackend("offline", stack, cfg, live=True)
             initial_tcp = backend.get_tcp()
@@ -668,8 +698,9 @@ class TeleopTests(unittest.TestCase):
             np.testing.assert_allclose(frame["ToolVectorActual"][:3], initial_tcp[:3], atol=.15)
             measure(*start)
             backend.get_tcp()
-            for _ in range(500):
-                backend.servo(backend.base_target(-6.), lambda: True)
+            self.assertEqual((cfg.j1_jog_speed_deg_s, cfg.rotation_only_joint_speed_deg_s, cfg.max_joint_speed_deg_s), (8., 8., 6.))
+            for _ in range(375):
+                backend.servo(backend.base_target(-8.), lambda: True, base_jog=True)
             np.testing.assert_allclose(frame["QActual"], start - [90.,0,0,0,0,0], atol=1e-8)
             tcp = backend.get_tcp()  # re-clutch 90 degrees away from the old box
             self.assertLess(tcp[0], 0)
@@ -848,10 +879,10 @@ class TeleopTests(unittest.TestCase):
         backend.solve(wrist_target, rotation_only=True, hand_velocity=np.array([30., 0., 0.]))
         self.assertEqual(backend.local_ik_step_mm, 0.)
 
-    def test_jerk_ramp_and_explicit_trial_wrist_ceiling(self):
+    def test_legacy_servo_jerk_ramp_and_speed_ceiling(self):
         backend = NovaBackend.__new__(NovaBackend)
         backend.config = self.config
-        backend.config.velocity_following = backend.config.trial_wrist_speed = True
+        backend.config.velocity_following = True
         backend.config.adaptive_max_joint_speed_deg_s = 20.
         backend.live = True
         backend.last_joint = np.zeros(6)
@@ -862,9 +893,9 @@ class TeleopTests(unittest.TestCase):
         backend.check_ready = lambda: {"QActual": backend.last_joint.copy()}
         for _ in range(6):
             previous = backend.previous_acceleration.copy()
-            backend.servo(np.full(6, 10.), lambda: True, rotation_only=True, hand_activity=1.)
+            backend.servo(np.full(6, 10.), lambda: True, hand_activity=1.)
             self.assertLessEqual(np.max(np.abs(backend.previous_acceleration - previous)), 36.000001)
-        self.assertEqual(backend.last_speed_limit, 30.)
+        self.assertEqual(backend.last_speed_limit, 20.)
         backend.servo(-np.ones(6), lambda: True, hand_activity=1.)
         self.assertEqual(backend.last_speed_limit, 20.)
         self.assertTrue(np.all(backend.previous_step <= 0.))
@@ -1118,9 +1149,9 @@ class TeleopTests(unittest.TestCase):
                  "QActual": np.array([89.81364, 7.51858, 100.69269, 340.08603, 345.0162, 89.99734]),
                  "ToolVectorActual": np.array([201.30019,-371.64697,411.49896,104.9838,1.70529,89.81433])}
         with ExitStack() as stack:
-            feedback = stack.enter_context(patch("nova2_teleop.RobotFeedback"))
+            feedback = stack.enter_context(patch("robot.backend.RobotFeedback"))
             feedback.return_value.__enter__.return_value.latest.return_value = frame
-            dashboard = stack.enter_context(patch("nova2_teleop.TeleopDashboard"))
+            dashboard = stack.enter_context(patch("robot.backend.TeleopDashboard"))
             backend = NovaBackend("unused", stack, self.config, live=False)
             q = backend.solve(backend.get_tcp() + [0,0,2,0,0,0])
             self.assertLess(max(abs(q - frame["QActual"])), 2)
@@ -1134,8 +1165,8 @@ class TeleopTests(unittest.TestCase):
             observed.append(feedback.last[0] if feedback.last is not None else None)
             return {"TimeStamp": next(stamps)}
         with (patch("nova2_teleop.socket.create_connection"),
-              patch("nova2_teleop.receive_frame"),
-              patch("nova2_teleop.parse_frame", side_effect=read)):
+              patch("robot.feedback.receive_frame"),
+              patch("robot.feedback.parse_frame", side_effect=read)):
             feedback.receive()
         self.assertEqual(observed[:2], [None, None])
         self.assertIsNotNone(observed[2])

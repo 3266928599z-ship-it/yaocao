@@ -139,6 +139,31 @@ class TrackingQPTests(unittest.TestCase):
         self.assertIs(type(backend.qp_diagnostics["send_feedback_stamp"]), int)
         self.assertEqual(backend.qp_diagnostics["send_feedback_stamp"], int(frame["TimeStamp"]))
 
+    def test_simple_wrist_removes_feedforward_and_boost_only_for_pinned_pose(self):
+        backend = NovaBackend.__new__(NovaBackend)
+        backend.config = load_config(DEFAULT_CONFIG, live=True)
+        frame = np.zeros(1, dtype=FEEDBACK_DTYPE)[0]
+        pose = np.array([400., 0., 350., 0., 0., 0.])
+        frame["ToolVectorActual"] = pose
+        backend.check_ready = Mock(return_value=frame)
+        backend.kinematics = Mock()
+        backend.kinematics.forward.return_value = (pose[:3], np.eye(3))
+        backend.kinematics.forward_with_jacobian.return_value = (pose[:3], np.eye(3), np.eye(6))
+        backend.live = False
+        backend.get_tcp()
+        hand = Mock(linear_velocity=np.zeros(3), angular_velocity=np.ones(3), activity=(1., 1.))
+        with patch("robot.backend.tracking_step", return_value=(np.zeros(6), {})) as solve:
+            for pinned in (True, False):
+                backend.solve_tracking_qp(pose, hand, rotation_only=pinned, clipped="")
+                twist = solve.call_args.args[1]
+                budget = solve.call_args.kwargs["requested_speed"]
+                if pinned:
+                    np.testing.assert_allclose(twist, 0.)
+                    self.assertEqual(budget, backend.config.rotation_only_joint_speed_deg_s)
+                else:
+                    self.assertGreater(np.linalg.norm(twist[3:]), 0.)
+                    self.assertEqual(budget, backend.config.qp_speed_deg_s)
+
     def test_isolated_timeout_brakes_once_then_recovers_or_rejects(self):
         backend = NovaBackend.__new__(NovaBackend)
         backend.config = load_config(DEFAULT_CONFIG, live=True)
@@ -158,7 +183,7 @@ class TrackingQPTests(unittest.TestCase):
         def solve():
             return backend.solve_tracking_qp(pose, hand, rotation_only=True, clipped="")
 
-        with patch("nova2_teleop.tracking_step", side_effect=TrackingQPTimeout("超时")):
+        with patch("robot.backend.tracking_step", side_effect=TrackingQPTimeout("超时")):
             goal = solve()
             np.testing.assert_allclose(goal, .092)
             self.assertFalse(backend.send_tracking_qp(goal, lambda: False, deadline=monotonic()+1.))
@@ -172,17 +197,23 @@ class TrackingQPTests(unittest.TestCase):
             with self.assertRaises(HandTargetRejected):
                 solve()
             backend.robot.ServoJ.assert_called_once()
-        with patch("nova2_teleop.QP_BUDGET_S", 1.):
-            recovered = solve()
-            self.assertLessEqual(backend.qp_diagnostics["requested_speed_deg_s"], 6.)
-            backend.send_tracking_qp(recovered, lambda: True, deadline=monotonic()+1.)
-            self.assertFalse(backend.last_qp_was_brake)
-        with patch("nova2_teleop.tracking_step", side_effect=TrackingQPError("无效解")):
+        with patch("robot.backend.QP_BUDGET_S", 1.):
+            for tick in range(4):
+                recovered = solve()
+                self.assertAlmostEqual(backend.qp_diagnostics["requested_speed_deg_s"], 8.)
+                self.assertEqual(backend.qp_diagnostics["recovery_ticks_remaining"], max(0, 3 - tick))
+                if tick == 0:
+                    self.assertFalse(backend.send_tracking_qp(recovered, lambda: False, deadline=monotonic()+1.))
+                    self.assertEqual(backend.qp_recovery_ticks, 3)
+                self.assertTrue(backend.send_tracking_qp(recovered, lambda: True, deadline=monotonic()+1.))
+                frame["QActual"] = recovered
+            self.assertEqual(backend.qp_recovery_ticks, 0)
+        with patch("robot.backend.tracking_step", side_effect=TrackingQPError("无效解")):
             with self.assertRaisesRegex(HandTargetRejected, "无效解"):
                 solve()
-        with patch("nova2_teleop.tracking_step", side_effect=TrackingQPTimeout("超时")):
+        with patch("robot.backend.tracking_step", side_effect=TrackingQPTimeout("超时")):
             brake = solve()
             frame["ToolVectorActual"][0] += 3.
             with self.assertRaisesRegex(HandTargetRejected, "定点转腕"):
                 backend.send_tracking_qp(brake, lambda: True, deadline=monotonic()+1.)
-            self.assertEqual(backend.robot.ServoJ.call_count, 2)
+            self.assertEqual(backend.robot.ServoJ.call_count, 5)

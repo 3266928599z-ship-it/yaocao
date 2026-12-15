@@ -1,9 +1,9 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from nova2_gripper import FAULT, FORCE, POSITION, SPEED, Gripper
+from nova2_gripper import FAULT, FORCE, POSITION, SPEED, Gripper, GripperCalibrationError
 
 
 class HoldTests(TestCase):
@@ -53,35 +53,45 @@ class HoldTests(TestCase):
             self.assertEqual((registers[FORCE], registers[SPEED]), (20, 30))
         return commands
 
+    def test_uninitialized_gripper_rejects_before_any_write(self):
+        gripper = Gripper(None, 0, None)
+        gripper.ready_arm = Mock()
+        gripper.limits = Mock(return_value=(0, 1000))
+        gripper.status = Mock(return_value=(0, 1, 1000))
+        gripper._set_register = Mock()
+        with self.assertRaisesRegex(GripperCalibrationError, "尚未初始化"):
+            gripper.move_while_held(opening=False, still_active=lambda: True)
+        gripper._set_register.assert_not_called()
+
     def test_one_second_moves_half_of_short_stroke(self):
         commands = self.run_hold(opening=False, actual=260, duration=.999)
-        self.assertEqual(len(commands), 10)
+        self.assertEqual(len(commands), 20)
         self.assertEqual(commands[-1], 130)
 
     def test_full_stroke_respects_the_step_limit_in_both_directions(self):
         self.assertEqual(self.run_hold(opening=True, actual=0, duration=.999, open_limit=1000),
-                         list(range(15, 151, 15)))
+                         list(range(15, 301, 15)))
         self.assertEqual(self.run_hold(opening=False, actual=1000, duration=.999, open_limit=1000),
-                         list(range(985, 849, -15)))
+                         list(range(985, 699, -15)))
 
     def test_release_does_not_issue_more_steps(self):
-        self.assertEqual(self.run_hold(opening=True, actual=130, duration=.05), [143])
+        self.assertEqual(self.run_hold(opening=True, actual=130, duration=.05), [136])
         self.assertEqual(self.run_hold(opening=True, actual=130, duration=0), [])
 
     def test_open_stops_at_calibrated_limit(self):
-        self.assertEqual(self.run_hold(opening=True, actual=250, duration=2), [260])
+        self.assertEqual(self.run_hold(opening=True, actual=255, duration=2), [260])
         self.assertEqual(self.run_hold(opening=True, actual=260, duration=2), [])
-        self.assertEqual(self.run_hold(opening=False, actual=10, duration=2), [0])
+        self.assertEqual(self.run_hold(opening=False, actual=5, duration=2), [0])
 
     def test_endpoint_within_feedback_tolerance_is_not_commanded_again(self):
-        self.assertEqual(self.run_hold(opening=True, actual=250, duration=2,
+        self.assertEqual(self.run_hold(opening=True, actual=255, duration=2,
                                        short_of_limit=True), [260])
 
     def test_contact_stops_closing(self):
-        self.assertEqual(self.run_hold(opening=False, actual=130, duration=2, contact=True), [117])
+        self.assertEqual(self.run_hold(opening=False, actual=130, duration=2, contact=True), [124])
 
     def test_stalled_feedback_does_not_queue_more_moves(self):
-        self.assertEqual(self.run_hold(opening=False, actual=130, duration=.05, stalled=True), [117])
+        self.assertEqual(self.run_hold(opening=False, actual=130, duration=.05, stalled=True), [124])
 
     def test_calibration_limits_each_step_and_saves_verified_feedback(self):
         with TemporaryDirectory() as temp:

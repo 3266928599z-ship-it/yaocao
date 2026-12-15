@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+from core.inputs import DelayTracker, stick_command, trigger_active
 import ipaddress
 import json
 import math
@@ -85,9 +86,6 @@ def describe_hand(hand):
     return f"xyz(m) [{xyz}]  xyzw [{quat}]  按键 [{','.join(pressed)}]  数值 {values}"
 
 
-STICK_DEADZONE = .20
-
-
 def held_control(frame):
     hand = frame["hands"]["right"]
     if (not hand or frame.get("head_emulated_position") is not False
@@ -97,7 +95,7 @@ def held_control(frame):
         return None
     buttons = hand["buttons"]
     trigger = buttons[0]
-    if trigger["pressed"] and trigger["value"] > .3:
+    if trigger_active(trigger, following=True):
         return "pose"
     if trigger["pressed"] or trigger["value"] > .3:
         return None
@@ -105,16 +103,15 @@ def held_control(frame):
         return "A" if buttons[4]["pressed"] else "B"
     if any(buttons[i]["pressed"] for i in (1, 4, 5)) or len(hand["axes"]) < 4:
         return None
-    x, y = hand["axes"][2:4]
-    peak = max(abs(x), abs(y))
-    if peak <= STICK_DEADZONE or min(abs(x), abs(y)) >= .8 * peak:
-        return None
-    return ("base", x > 0) if abs(x) > abs(y) else ("lift", y > 0)
+    axis, speed = stick_command(hand)
+    return (axis, speed < 0) if axis in ("base", "lift") else None
 
 
 class TrackingMonitor:
     def __init__(self):
         self.listeners = set()
+        self.delay = DelayTracker()
+        self.relative_delay_s = 0.
         self.control_epoch = 0
         self.held = None
         self.source = None
@@ -122,6 +119,8 @@ class TrackingMonitor:
         self.received = None
         self.count = 0
         self.rejected = 0
+        self.capture_gaps = 0
+        self.arrival_gaps = 0
         self.rate = 0.0
         self.stream_id = None
         self.calibration_instruction = ""
@@ -135,8 +134,10 @@ class TrackingMonitor:
     def snapshot(self):
         age = None if self.received is None else time.monotonic() - self.received
         return {"connected": self.source is not None, "age_s": age,
+                "relative_delay_s": self.relative_delay_s, "jitter_ms": self.delay.jitter_ms,
                 "control_epoch": self.control_epoch, "count": self.count, "rejected": self.rejected, "hz": self.rate,
                 "stream_id": self.stream_id, "received_monotonic": self.received,
+                "capture_gaps": self.capture_gaps, "arrival_gaps": self.arrival_gaps,
                 "frame": self.frame}
 
     async def publish(self, connection):
@@ -163,8 +164,19 @@ class TrackingMonitor:
                     self.rejected += 1
                     continue
                 now = time.monotonic()
+                # Count gaps before teleop listeners coalesce a burst into one snapshot.
+                if self.frame is not None:
+                    self.arrival_gaps += int(now - self.received > .2)
+                    if frame.get("reference_id") == self.frame.get("reference_id"):
+                        self.capture_gaps += int(frame["time_ms"] - self.frame["time_ms"] > 200)
                 if frame.get("reference_id"):
                     self.stream_id = frame["reference_id"]
+                if self.frame is None or frame.get("reference_id") != self.frame.get("reference_id"):
+                    self.delay = DelayTracker()
+                delay = self.delay.observe(frame["time_ms"], now)
+                if (delay > .2) != (self.relative_delay_s > .2):
+                    self.control_epoch += 1
+                self.relative_delay_s = delay
                 held = held_control(frame)
                 if (self.held is not None and self.held != held or self.frame is not None and (
                         frame["seq"] <= self.frame["seq"] or
