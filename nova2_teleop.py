@@ -17,6 +17,7 @@ import socket
 import ssl
 import threading
 import time
+import capture
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -624,6 +625,8 @@ class InputReceiver:
                     snapshot["hand_velocity_m_s"] = ((position - previous[3]) / dt).tolist()
             self.previous_sample = (stream, frame["seq"], frame["time_ms"], position)
         self.last = (at, snapshot)
+        if capture.active:
+            capture.emit("quest", frame=snapshot.get("frame"))
 
     async def read_snapshots(self):
         async with webxr_channel(self.url, "teleop", self.context) as ws:
@@ -705,6 +708,9 @@ class RobotFeedback:
                             raise ValueError("V4 反馈时间戳回退。")
                         if stamp > previous:
                             self.last = (time.monotonic(), frame)
+                            if capture.active:
+                                capture.emit("state", device=stamp, q=frame["QActual"], dq=frame["QDActual"],
+                                             tcp=frame["ToolVectorActual"], mode=int(frame["RobotMode"]))
                         elif self.last is not None:
                             # Observe flag changes even on duplicates, but do not renew freshness.
                             self.last = (self.last[0], frame)
@@ -1144,7 +1150,11 @@ class NovaBackend:
             self.qp_diagnostics.update(status="rejected", reason=reason)
             raise HandTargetRejected(reason)
         self.sent_motion = True
+        sent_ns = time.monotonic_ns()
         self.robot.ServoJ(*goal, t=PERIOD_S)
+        if capture.active:
+            capture.emit("action", t=sent_ns, q=goal.copy(), dq=movement / PERIOD_S,
+                         ack_ns=time.monotonic_ns())
         self.last_qp_was_brake = braking
         if braking:
             self.qp_envelope = None
@@ -1254,7 +1264,11 @@ class NovaBackend:
             return False
         # Mark motion as possible before sending, including lost acknowledgements.
         self.sent_motion = True
+        sent_ns = time.monotonic_ns()
         self.robot.ServoJ(*goal, t=PERIOD_S)
+        if capture.active:
+            capture.emit("action", t=sent_ns, q=goal.copy(), dq=movement / PERIOD_S,
+                         ack_ns=time.monotonic_ns())
         self.last_speed_limit = speed
         self.last_motion_limits = limiting
         if hand_activity is not None and self.config.velocity_following:
@@ -1367,6 +1381,8 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
 
     def status(text):
         if live:
+            if capture.active:
+                text += " | " + capture.active.hud()
             receiver.hud = (planner.config.calibration_stream_id, text[:300], time.monotonic())
 
     def stop(reason):
@@ -1374,6 +1390,7 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
         if not backend.sent_motion:
             status(reason)
             return
+        capture.emit("stop", reason=reason)
         status("停止确认中：" + reason)
         if diagnostics:
             diagnostics.record(event="stop_requested", reason=reason)
@@ -1381,9 +1398,11 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
             backend.stop_and_observe(reason)
         except Exception as exc:
             status(str(exc))
+            capture.emit("fault", reason=str(exc))
             if diagnostics:
                 diagnostics.record(event="stop_error", reason=str(exc))
             raise
+        capture.emit("standstill", reason=reason)
         confirmed_reason = "已停稳。" + reason
         status(confirmed_reason)
         if diagnostics:
@@ -1538,6 +1557,9 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
                        else confirmed_reason or "等待释放按键、摇杆回中")
             elif action.kind in ("lost", "reclutch") and not was_engaged:
                 status(confirmed_reason if action.kind == "reclutch" and confirmed_reason else action.reason)
+            if capture.active:
+                capture.emit("mode", mode=action.kind)
+                capture.active.buttons(snapshot if tracked else None)
             if diagnostics:
                 frame = (snapshot or {}).get("frame") or {}
                 hand = (frame.get("hands") or {}).get("right") or {}
@@ -1586,6 +1608,8 @@ def run_loop(receiver, planner, backend=None, diagnostics=None):
     finally:
         if live and backend.sent_motion:
             stop(exit_reason)
+        if capture.active:
+            capture.emit("fault", reason=exit_reason)
 
 
 def preview_origin(config):
@@ -1605,6 +1629,13 @@ def run_live_session(ip, receiver, config, notify, *, rotation_only, diagnostics
         planner = TeleopPlanner(config, strict=True, rotation_only=rotation_only)
         with ExitStack() as robot_stack:
             backend = NovaBackend(ip, robot_stack, config, live=True)
+            if capture.active:
+                with tool_session(backend) as tool:
+                    limits = tool.limits()
+                    if not limits or limits[1] <= limits[0]:
+                        raise ValueError("采集需要夹爪标定")
+                    _, grip, actual = tool.idle_state()
+                    capture.emit("grip", actual=actual, target=actual, limits=limits, status=grip)
             buttons = ("按住食指扳机定点转腕。" if rotation_only else
                        "松开按键，右摇杆前推升、后拉降，左右转底座，回中停止。按食指扳机跟随位姿，中指侧键加食指扳机定点转腕。")
             notify("实机遥操就绪。松开扳机及 A/B。" + buttons)
@@ -1660,6 +1691,9 @@ def main():
     parser.add_argument("--log", type=Path, help="新建 JSONL 诊断文件")
     parser.add_argument("--calibrate-gripper-opening", type=int, metavar="CLOSED_RAW",
                         help="逐步试开夹爪并现场确认工作张开端，参数为已确认的原始闭合位置")
+    parser.add_argument("--record-dir", type=Path)
+    parser.add_argument("--task", default="T001")
+    parser.add_argument("--operator", default="local")
     args = parser.parse_args()
     live = args.mode == "live"
     if args.trial_30dps and (not live or not args.rotation_only or args.legacy_following or args.demo
@@ -1761,6 +1795,9 @@ def main():
                     trial_wrist_speed_deg_s=TRIAL_WRIST_SPEED_DEG_S if config.trial_wrist_speed else None,
                     pose_filter_tau_ms=None if config.adaptive_tracking else 1000 * HandPoseFilter.TIME_CONSTANT_S,
                 )
+            if live and args.record_dir:
+                capture.active = capture.Recorder(args.record_dir, args.task, args.operator)
+                stack.callback(capture.active.close)
             receiver = stack.enter_context(InputReceiver(args.url, cert))
             if live:
                 from nova2_teleop_calibrate import headset_instructions

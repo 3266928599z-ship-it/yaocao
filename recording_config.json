@@ -1,0 +1,1 @@
+{"fps":20,"cameras":["external","external"],"min_free_mb":1024,"max_skew_ms":20,"max_drop":0.01,"camera_fps":[30,30],"queue_size":384}

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import time
+import capture
 from urllib.parse import quote
 
 
@@ -280,6 +281,8 @@ class Gripper:
                 return released
             self.ready_arm()
             init, grip, actual = self.status()
+            capture.emit("grip", actual=actual, target=actual if pending is None else pending,
+                         limits=limits, status=grip)
             if init != 1 or not closed <= actual <= opened or self.read(FAULT):
                 raise ValueError("夹爪反馈、初始化状态或故障状态异常。")
             if not opening and grip == 2:
@@ -320,6 +323,7 @@ class Gripper:
                 if self.read(POSITION) != target:
                     raise ValueError("夹爪步进目标未获确认。")
                 pending = target
+                capture.emit("grip", actual=actual, target=target, limits=limits, status=grip)
                 step_deadline = time.monotonic() + HOLD_STEP_TIMEOUT_S
             time.sleep(HOLD_UPDATE_S)
 
